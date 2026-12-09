@@ -11,6 +11,7 @@ use walkdir::WalkDir;
 use crate::codecs;
 use crate::format::*;
 use crate::media::{self, Encoder, ProxySettings, Route};
+use crate::sequence;
 
 // ---------------------------------------------------------------------------
 // Pack
@@ -136,7 +137,13 @@ pub fn pack(src: &Path, out: &Path, opts: &PackOptions) -> Result<PackReport> {
         }
         let rel = to_posix_rel(src, entry.path())?;
         let kind = media::classify(entry.path());
-        let route = media::route(kind, opts.mode);
+        let mut route = media::route(kind, opts.mode);
+        if route == Route::Proxy && kind == MediaKind::CameraRaw {
+            let bridge = proxy_settings.as_ref().and_then(|s| s.braw_bridge.as_ref());
+            if !(media::is_braw(entry.path()) && bridge.is_some()) {
+                route = Route::ManifestOnly;
+            }
+        }
         plan.push(Planned { abs: entry.path().to_path_buf(), rel, kind, route, proxy_rel: None });
     }
 
@@ -157,6 +164,29 @@ pub fn pack(src: &Path, out: &Path, opts: &PackOptions) -> Result<PackReport> {
         p.proxy_rel = Some(chosen);
     }
 
+    // Numbered DPX/TIFF frames become FFV1 sequences (needs ffmpeg, in both modes).
+    let seq_ffmpeg = media::find_tool("ffmpeg");
+    let seq_groups: Vec<Vec<usize>> = {
+        let rels: Vec<&str> = plan
+            .iter()
+            .map(|p| if matches!(p.route, Route::Lossless(_)) { p.rel.as_str() } else { "" })
+            .collect();
+        sequence::find_sequences(&rels)
+    };
+    if seq_ffmpeg.is_none() && !seq_groups.is_empty() {
+        let msg = "ffmpeg not found: image sequences are stored frame by frame instead of as FFV1".to_owned();
+        log(&format!("note: {msg}"));
+        report.warnings.push(msg);
+    }
+    let seq_groups = if seq_ffmpeg.is_some() { seq_groups } else { Vec::new() };
+    let seq_of: HashMap<usize, usize> = seq_groups
+        .iter()
+        .enumerate()
+        .flat_map(|(g, idxs)| idxs.iter().map(move |&i| (i, g)))
+        .collect();
+    // 0 = not yet tried, 1 = stored as a sequence, 2 = fell back to per-file.
+    let mut seq_state = vec![0u8; seq_groups.len()];
+
     // ---- Write ----------------------------------------------------------
     let out_dir = out_abs.parent().unwrap();
     let tmp = tempfile::Builder::new()
@@ -172,6 +202,46 @@ pub fn pack(src: &Path, out: &Path, opts: &PackOptions) -> Result<PackReport> {
 
     for (i, p) in plan.iter().enumerate() {
         let n = i + 1;
+        if let Some(&g) = seq_of.get(&i) {
+            if seq_state[g] == 1 {
+                continue; // already written with the rest of its sequence
+            }
+            if seq_state[g] == 0 {
+                let group = &seq_groups[g];
+                let frames: Vec<PathBuf> = group.iter().map(|&k| plan[k].abs.clone()).collect();
+                let label = format!("{} .. {} ({} frames)", plan[group[0]].rel, plan[*group.last().unwrap()].rel, group.len());
+                log(&format!("[{n}/{total}] ffv1   {label} ..."));
+                match store_sequence(&mut w, tmp.path(), seq_ffmpeg.as_deref().unwrap(), &frames)? {
+                    Ok((stored, records)) => {
+                        let orig: u64 = records.iter().map(|r| r.size).sum();
+                        log(&format!("          -> {} -> {}", human(orig), human(stored.stored_size)));
+                        report.original_bytes += orig;
+                        dedup.insert(DedupKey::Lossless(format!("seq:{}", stored.stored_blake3)), stored.clone());
+                        for (fi, (&k, rec)) in group.iter().zip(&records).enumerate() {
+                            files.push(FileEntry {
+                                relative_path: plan[k].rel.clone(),
+                                kind: plan[k].kind,
+                                codec: StoredCodec::Ffv1Seq,
+                                original_size: rec.size,
+                                original_blake3: rec.blake3.clone(),
+                                stored_size: stored.stored_size,
+                                stored_blake3: stored.stored_blake3.clone(),
+                                payload_offset: stored.offset,
+                                dedup_of: None,
+                                proxy: None,
+                                seq_frame: Some(fi as u32),
+                            });
+                        }
+                        seq_state[g] = 1;
+                        continue;
+                    }
+                    Err(why) => {
+                        log(&format!("          note: storing these frames one by one ({why})"));
+                        seq_state[g] = 2;
+                    }
+                }
+            }
+        }
         let entry = match p.route {
             Route::Lossless(prefer) => {
                 let start = w.position();
@@ -232,6 +302,7 @@ pub fn pack(src: &Path, out: &Path, opts: &PackOptions) -> Result<PackReport> {
                     payload_offset: stored.offset,
                     dedup_of,
                     proxy: None,
+                    seq_frame: None,
                 }
             }
             Route::Proxy => {
@@ -294,6 +365,7 @@ pub fn pack(src: &Path, out: &Path, opts: &PackOptions) -> Result<PackReport> {
                             payload_offset: stored.offset,
                             dedup_of,
                             proxy: Some(meta),
+                            seq_frame: None,
                         }
                     }
                     Err(e) => {
@@ -307,10 +379,12 @@ pub fn pack(src: &Path, out: &Path, opts: &PackOptions) -> Result<PackReport> {
             Route::ManifestOnly => {
                 let (h, size) = hash_file(&p.abs)?;
                 report.original_bytes += size;
-                let msg = format!(
-                    "{}: no decoder available (braw-bridge/r3d-bridge not built yet); only its hash is recorded",
-                    p.rel
-                );
+                let why = if media::is_braw(&p.abs) {
+                    "braw-bridge not found (put it next to filmpack or set FILMPACK_BRAW_BRIDGE)"
+                } else {
+                    "no decoder for this camera format in this build"
+                };
+                let msg = format!("{}: {why}; only its hash is recorded", p.rel);
                 log(&format!("[{n}/{total}] WARNING {msg}"));
                 report.warnings.push(msg);
                 manifest_only(p, h.to_hex().to_string(), size)
@@ -349,6 +423,7 @@ fn manifest_only(p: &Planned, hash: String, size: u64) -> FileEntry {
         payload_offset: 0,
         dedup_of: None,
         proxy: None,
+        seq_frame: None,
     }
 }
 
@@ -451,6 +526,71 @@ fn catch_codec_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 /// Encode with a specialised codec, then immediately decode what was written
 /// and compare against the original's BLAKE3. Only a verified, smaller
 /// result is kept; otherwise the writer is rewound and the reason returned.
+/// Write a whole frame sequence as one FFV1 payload, then decode it straight
+/// back out of the archive and check every frame is bit-exact. On any problem
+/// the archive is rewound and `Ok(Err(reason))` returned.
+fn store_sequence(
+    w: &mut ArchiveWriter,
+    archive_tmp: &Path,
+    ffmpeg: &Path,
+    frames: &[PathBuf],
+) -> Result<std::result::Result<(Stored, Vec<sequence::FrameRecord>), String>> {
+    let start = w.position();
+    let mut hw = HashWriter::new(w.out());
+    let res = sequence::encode(ffmpeg, frames, &mut hw);
+    let (_, sh, sn) = hw.finish();
+    w.advance(sn);
+    let fail = |w: &mut ArchiveWriter, why: String| -> Result<std::result::Result<(Stored, Vec<sequence::FrameRecord>), String>> {
+        w.rewind_to(start)?;
+        Ok(Err(why))
+    };
+    let records = match res {
+        Ok(Ok((records, total))) if total == sn => records,
+        Ok(Ok(_)) => return fail(w, "internal: payload length mismatch".into()),
+        Ok(Err(why)) => return fail(w, why),
+        Err(e) => return fail(w, format!("{e:#}")),
+    };
+    let orig: u64 = records.iter().map(|r| r.size).sum();
+    if sn >= orig {
+        return fail(w, "no size gain".into());
+    }
+    w.flush()?;
+
+    let mut bad: Option<usize> = None;
+    let slice = SliceReader::open(archive_tmp, start, sn)?;
+    let decoded = sequence::decode(ffmpeg, slice, sn, |i, parts| {
+        let mut h = blake3::Hasher::new();
+        let mut n = 0u64;
+        for part in parts {
+            h.update(part);
+            n += part.len() as u64;
+        }
+        let rec = &records[i];
+        if bad.is_none() && (n != rec.size || h.finalize().to_hex().as_str() != rec.blake3) {
+            bad = Some(i);
+        }
+        Ok(())
+    });
+    match decoded {
+        Err(e) => return fail(w, format!("verify decode failed: {e:#}")),
+        Ok(count) if count != records.len() => return fail(w, "verify decode lost frames".into()),
+        Ok(_) => {}
+    }
+    if let Some(i) = bad {
+        return fail(w, format!("verify decode: frame {} was not bit-exact", frames[i].display()));
+    }
+    Ok(Ok((
+        Stored {
+            codec: StoredCodec::Ffv1Seq,
+            offset: start,
+            stored_size: sn,
+            stored_blake3: sh.to_hex().to_string(),
+            first_path: String::new(),
+        },
+        records,
+    )))
+}
+
 fn try_specialised(
     w: &mut ArchiveWriter,
     archive_tmp: &Path,
@@ -618,8 +758,33 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: &UnpackOptions) -> Result<Un
     let mut report = UnpackReport::default();
     let mut failures = Vec::new();
     let total = entries.len();
+    let mut seq_done: HashSet<u64> = HashSet::new();
     for (i, e) in entries.iter().enumerate() {
         let n = i + 1;
+        if e.codec == StoredCodec::Ffv1Seq {
+            if !seq_done.insert(e.payload_offset) {
+                continue;
+            }
+            let group: Vec<(usize, &FileEntry)> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| x.codec == StoredCodec::Ffv1Seq && x.payload_offset == e.payload_offset)
+                .collect();
+            for (k, rel, res) in extract_sequence(&reader, &group, out_dir, opts.force) {
+                match res {
+                    Ok(()) => {
+                        report.extracted += 1;
+                        report.verified_bit_exact += 1;
+                        log(&format!("[{}/{total}] ok     {rel} (FFV1 frame, BLAKE3 bit-exact)", k + 1));
+                    }
+                    Err(err) => {
+                        log(&format!("[{}/{total}] FAILED {rel}: {err:#}", k + 1));
+                        failures.push(format!("{rel}: {err:#}"));
+                    }
+                }
+            }
+            continue;
+        }
         if e.codec == StoredCodec::ManifestOnly {
             log(&format!("[{n}/{total}] skip   {} (manifest-only, no payload)", e.relative_path));
             report.skipped_manifest_only.push(e.relative_path.clone());
@@ -719,6 +884,112 @@ fn extract_one(reader: &mut ArchiveReader, e: &FileEntry, out_dir: &Path, force:
     Ok(target_rel)
 }
 
+/// Restore the selected frames of one FFV1 sequence payload. Decodes the
+/// payload once and writes each wanted frame as it comes out.
+fn extract_sequence(
+    reader: &ArchiveReader,
+    group: &[(usize, &FileEntry)],
+    out_dir: &Path,
+    force: bool,
+) -> Vec<(usize, String, Result<()>)> {
+    let first = group[0].1;
+    let all_fail = |why: String| {
+        group
+            .iter()
+            .map(|(k, e)| (*k, e.relative_path.clone(), Err(anyhow::anyhow!("{why}"))))
+            .collect::<Vec<_>>()
+    };
+    let Some(ffmpeg) = media::find_tool("ffmpeg") else {
+        return all_fail("ffmpeg is needed to restore image sequences (install it or put it next to filmpack)".into());
+    };
+
+    // Check the stored bytes before decoding anything.
+    let stored_ok = (|| -> Result<()> {
+        let mut r = HashReader::new(SliceReader::open(&reader.path, first.payload_offset, first.stored_size)?);
+        io::copy(&mut r, &mut io::sink())?;
+        let (h, n) = r.finish();
+        ensure!(
+            n == first.stored_size && h.to_hex().as_str() == first.stored_blake3,
+            "stored payload BLAKE3 mismatch (archive data is damaged)"
+        );
+        Ok(())
+    })();
+    if let Err(e) = stored_ok {
+        return all_fail(format!("{e:#}"));
+    }
+
+    // Where each wanted frame goes.
+    let mut results: Vec<(usize, String, Option<Result<()>>)> = Vec::new();
+    let mut by_frame: HashMap<u32, (usize, PathBuf, PathBuf)> = HashMap::new();
+    for (slot, (k, e)) in group.iter().enumerate() {
+        results.push((*k, e.relative_path.clone(), None));
+        let prep = (|| -> Result<(PathBuf, PathBuf)> {
+            let idx = e.seq_frame.context("sequence entry without a frame index")?;
+            ensure!(!by_frame.contains_key(&idx), "two entries claim frame {idx}");
+            let rel = sanitize_relative_path(&e.relative_path)?;
+            let parent = safe_create_parents(out_dir, &rel)?;
+            let target = out_dir.join(&rel);
+            if let Ok(m) = fs::symlink_metadata(&target) {
+                ensure!(!m.file_type().is_symlink(), "refusing to overwrite symlink {}", target.display());
+                ensure!(force, "{} already exists (use --force to overwrite)", target.display());
+            }
+            Ok((parent, target))
+        })();
+        match prep {
+            Ok((parent, target)) => {
+                by_frame.insert(e.seq_frame.unwrap(), (slot, parent, target));
+            }
+            Err(err) => results[slot].2 = Some(Err(err)),
+        }
+    }
+
+    let write_frame = |e: &FileEntry, parent: &Path, target: &Path, parts: &[&[u8]]| -> Result<()> {
+        let mut tmp = tempfile::Builder::new().prefix(".filmpack-").tempfile_in(parent)?;
+        let mut h = blake3::Hasher::new();
+        let mut n = 0u64;
+        {
+            let mut out = BufWriter::with_capacity(IO_BUF, tmp.as_file_mut());
+            for part in parts {
+                h.update(part);
+                n += part.len() as u64;
+                out.write_all(part)?;
+            }
+            out.flush()?;
+        }
+        ensure!(
+            n == e.original_size && h.finalize().to_hex().as_str() == e.original_blake3,
+            "original BLAKE3 mismatch after extraction"
+        );
+        set_normal_permissions(tmp.as_file())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(target).map_err(|e| e.error)?;
+        Ok(())
+    };
+
+    let decoded = SliceReader::open(&reader.path, first.payload_offset, first.stored_size).and_then(|slice| {
+        sequence::decode(&ffmpeg, slice, first.stored_size, |i, parts| {
+            if let Some((slot, parent, target)) = by_frame.get(&(i as u32)) {
+                let e = group[*slot].1;
+                results[*slot].2 = Some(write_frame(e, parent, target, parts));
+            }
+            Ok(())
+        })
+    });
+    let decode_err = decoded.err().map(|e| format!("{e:#}"));
+    results
+        .into_iter()
+        .map(|(k, rel, r)| {
+            let r = r.unwrap_or_else(|| {
+                Err(anyhow::anyhow!(
+                    "frame was not restored: {}",
+                    decode_err.as_deref().unwrap_or("its frame is missing from the stream")
+                ))
+            });
+            (k, rel, r)
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Verify masters
 // ---------------------------------------------------------------------------
@@ -814,7 +1085,11 @@ pub fn inspect_text(r: &ArchiveReader) -> String {
             codec_label(f.codec),
             format!("{:?}", f.kind).to_lowercase(),
             human(f.original_size),
-            if f.dedup_of.is_some() { "(dedup)".into() } else { human(f.stored_size) },
+            match (f.dedup_of.is_some(), f.seq_frame) {
+                (true, _) => "(dedup)".into(),
+                (_, Some(0)) | (_, None) => human(f.stored_size),
+                (_, Some(i)) => format!("(seq #{i})"),
+            },
             &f.original_blake3[..16],
             f.relative_path
         );
@@ -868,6 +1143,7 @@ fn codec_label(c: StoredCodec) -> &'static str {
         StoredCodec::Lepton => "lepton",
         StoredCodec::JpegXl => "jxl",
         StoredCodec::Sparse => "sparse",
+        StoredCodec::Ffv1Seq => "ffv1",
     }
 }
 

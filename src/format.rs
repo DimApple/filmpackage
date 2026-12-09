@@ -143,6 +143,10 @@ pub enum StoredCodec {
     JpegXl,
     /// Zero-block-collapsed raw bytes.
     Sparse,
+    /// One frame of a numbered DPX/TIFF sequence; the payload (shared by the
+    /// whole sequence) is an FFV1 stream plus per-frame header sidecars.
+    #[serde(rename = "ffv1seq")]
+    Ffv1Seq,
 }
 
 impl StoredCodec {
@@ -173,6 +177,13 @@ pub struct ProxyMeta {
     pub encoder: String,
     /// File name of a LUT burned into the proxy, if any.
     pub lut: Option<String>,
+    /// What decoded the master, when it wasn't ffmpeg itself
+    /// (e.g. `braw-bridge 0.3.0, SDK pipeline cuda`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder: Option<String>,
+    /// Number of frames in the master, when known; the proxy must match it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -194,6 +205,9 @@ pub struct FileEntry {
     pub dedup_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyMeta>,
+    /// Position of this frame inside its sequence payload (`Ffv1Seq` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_frame: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

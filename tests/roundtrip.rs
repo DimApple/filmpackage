@@ -370,6 +370,7 @@ fn malicious_paths_are_rejected_on_unpack() {
                 payload_offset: HEADER_LEN,
                 dedup_of: None,
                 proxy: None,
+                seq_frame: None,
             }],
             warnings: vec![],
         };

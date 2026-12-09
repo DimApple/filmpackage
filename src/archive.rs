@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use walkdir::WalkDir;
 
+use crate::codecs;
 use crate::format::*;
 use crate::media::{self, Encoder, ProxySettings, Route};
 
@@ -174,11 +175,35 @@ pub fn pack(src: &Path, out: &Path, opts: &PackOptions) -> Result<PackReport> {
         let entry = match p.route {
             Route::Lossless(prefer) => {
                 let start = w.position();
-                let (mut stored, orig_hash, orig_size) =
-                    store_lossless(&mut w, &p.abs, prefer, opts.zstd_level)?;
+                let special = match prefer {
+                    StoredCodec::Zstd => codecs::preferred(&p.abs, p.kind),
+                    other => other,
+                };
+                let (mut stored, orig_hash, orig_size) = if special.is_specialised() {
+                    // Hash first so duplicates skip the (slow) encode entirely.
+                    let (h, size) = hash_file(&p.abs)?;
+                    let hex = h.to_hex().to_string();
+                    if dedup.contains_key(&DedupKey::Lossless(hex.clone())) {
+                        (dedup[&DedupKey::Lossless(hex.clone())].clone(), hex, size)
+                    } else {
+                        match try_specialised(&mut w, tmp.path(), &p.abs, special, &h, size)? {
+                            Ok(s) => (s, hex, size),
+                            Err(why) => {
+                                if !opts.quiet && why != NOT_APPLICABLE {
+                                    eprintln!("          note: {} -> zstd ({why})", p.rel);
+                                }
+                                store_lossless(&mut w, tmp.path(), &p.abs, StoredCodec::Zstd, opts.zstd_level)?
+                            }
+                        }
+                    }
+                } else {
+                    store_lossless(&mut w, tmp.path(), &p.abs, prefer, opts.zstd_level)?
+                };
                 let key = DedupKey::Lossless(orig_hash.clone());
                 let dedup_of = if let Some(prev) = dedup.get(&key) {
-                    w.rewind_to(start)?;
+                    if w.position() > start {
+                        w.rewind_to(start)?;
+                    }
                     stored = prev.clone();
                     report.deduplicated += 1;
                     log(&format!("[{n}/{total}] dedup  {} = {}", p.rel, prev.first_path));
@@ -331,6 +356,7 @@ fn manifest_only(p: &Planned, hash: String, size: u64) -> FileEntry {
 /// every byte is read once; falls back to Raw when Zstd doesn't help.
 fn store_lossless(
     w: &mut ArchiveWriter,
+    archive_tmp: &Path,
     path: &Path,
     prefer: StoredCodec,
     level: i32,
@@ -338,22 +364,39 @@ fn store_lossless(
     let expected_len = fs::metadata(path)?.len();
     let start = w.position();
 
-    let write_raw = |w: &mut ArchiveWriter| -> Result<(blake3::Hash, u64)> {
+    // Returns (hash, size, bytes found in all-zero 64 KiB blocks).
+    let write_raw = |w: &mut ArchiveWriter| -> Result<(blake3::Hash, u64, u64)> {
         let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let mut r = HashReader::new(BufReader::with_capacity(IO_BUF, f));
+        let mut zc = codecs::sparse::ZeroCounter::new(HashReader::new(BufReader::with_capacity(IO_BUF, f)));
         let mut hw = HashWriter::new(w.out());
-        io::copy(&mut r, &mut hw)?;
+        zc.copy_to(&mut hw)?;
         let (_, sh, n) = hw.finish();
-        let (oh, on) = r.finish();
+        let zero = zc.zero_bytes;
+        let (oh, on) = zc.inner.finish();
         ensure!(on == n && sh == oh, "internal error: raw copy mismatch");
         w.advance(n);
-        Ok((oh, on))
+        Ok((oh, on, zero))
     };
 
     let (codec, orig_hash, orig_size, stored_hash, stored_size) = match prefer {
         StoredCodec::Raw => {
-            let (h, n) = write_raw(w)?;
-            (StoredCodec::Raw, h, n, h, n)
+            let (h, n, zero) = write_raw(w)?;
+            let mut res = (StoredCodec::Raw, h, n, h, n);
+            if zero >= codecs::sparse::MIN_ZERO_BYTES {
+                // Lots of zero blocks (e.g. pre-allocated clip): collapse them.
+                w.rewind_to(start)?;
+                match try_specialised(w, archive_tmp, path, StoredCodec::Sparse, &h, n)? {
+                    Ok(s) => {
+                        let sh = blake3::Hash::from_hex(&s.stored_blake3)?;
+                        res = (StoredCodec::Sparse, h, n, sh, s.stored_size);
+                    }
+                    Err(_) => {
+                        let (h2, _, _) = write_raw(w)?;
+                        ensure!(h2 == h, "{} changed while being packed", path.display());
+                    }
+                }
+            }
+            res
         }
         StoredCodec::Zstd => {
             let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -369,7 +412,7 @@ fn store_lossless(
                 // Incompressible (already-compressed media, random data):
                 // store raw so the archive never grows a file.
                 w.rewind_to(start)?;
-                let (h2, n2) = write_raw(w)?;
+                let (h2, n2, _) = write_raw(w)?;
                 ensure!(h2 == oh, "{} changed while being packed", path.display());
                 (StoredCodec::Raw, h2, n2, h2, n2)
             } else {
@@ -394,6 +437,86 @@ fn store_lossless(
         orig_hash.to_hex().to_string(),
         orig_size,
     ))
+}
+
+const NOT_APPLICABLE: &str = "not applicable";
+
+/// Run codec code, turning a panic inside a third-party decoder/encoder into
+/// an ordinary error instead of aborting the whole pack/unpack.
+fn catch_codec_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("codec panicked")))
+}
+
+/// Encode with a specialised codec, then immediately decode what was written
+/// and compare against the original's BLAKE3. Only a verified, smaller
+/// result is kept; otherwise the writer is rewound and the reason returned.
+fn try_specialised(
+    w: &mut ArchiveWriter,
+    archive_tmp: &Path,
+    path: &Path,
+    codec: StoredCodec,
+    orig_hash: &blake3::Hash,
+    orig_size: u64,
+) -> Result<std::result::Result<Stored, String>> {
+    let start = w.position();
+    let mut hw = HashWriter::new(w.out());
+    let res = catch_codec_panic(|| codecs::encode(codec, path, &mut hw));
+    let (_, sh, sn) = hw.finish();
+    w.advance(sn);
+    let fail = |w: &mut ArchiveWriter, why: String| -> Result<std::result::Result<Stored, String>> {
+        w.rewind_to(start)?;
+        Ok(Err(why))
+    };
+    match res {
+        Ok(true) => {}
+        Ok(false) => return fail(w, NOT_APPLICABLE.into()),
+        Err(e) => return fail(w, format!("{e:#}")),
+    }
+    if sn >= orig_size {
+        return fail(w, "no size gain".into());
+    }
+    w.flush()?;
+    let mut check = HashWriter::new(LimitWriter::new(io::sink(), orig_size.saturating_add(1)));
+    let dec = catch_codec_panic(|| codecs::decode(codec, archive_tmp, start, sn, &mut check));
+    let (_, dh, dn) = check.finish();
+    if let Err(e) = dec {
+        return fail(w, format!("verify decode failed: {e:#}"));
+    }
+    if dn != orig_size || dh != *orig_hash {
+        return fail(w, "verify decode was not bit-exact".into());
+    }
+    Ok(Ok(Stored {
+        codec,
+        offset: start,
+        stored_size: sn,
+        stored_blake3: sh.to_hex().to_string(),
+        first_path: String::new(),
+    }))
+}
+
+/// Writer that fails once more than `limit` bytes are written.
+pub struct LimitWriter<W> {
+    inner: W,
+    left: u64,
+}
+impl<W: Write> LimitWriter<W> {
+    pub fn new(inner: W, limit: u64) -> Self {
+        LimitWriter { inner, left: limit }
+    }
+}
+impl<W: Write> Write for LimitWriter<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if b.len() as u64 > self.left {
+            return Err(io::Error::other("output larger than recorded original size"));
+        }
+        let n = self.inner.write(b)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn encode_and_store_proxy(
@@ -540,11 +663,20 @@ fn extract_one(reader: &mut ArchiveReader, e: &FileEntry, out_dir: &Path, force:
     }
 
     let mut tmp = tempfile::Builder::new().prefix(".filmpack-").tempfile_in(&parent)?;
+    let archive_path = reader.path.clone();
     let payload = reader.payload(e)?;
     let mut stored_reader = HashReader::new(payload);
     let mut out = HashWriter::new(BufWriter::with_capacity(IO_BUF, tmp.as_file_mut()));
     // Never write more than original_size + 1 bytes (decompression-bomb guard).
     let limit = e.original_size.saturating_add(1);
+
+    let check_stored = |h: blake3::Hash, n: u64| -> Result<()> {
+        ensure!(
+            n == e.stored_size && h.to_hex().as_str() == e.stored_blake3,
+            "stored payload BLAKE3 mismatch (archive data is damaged)"
+        );
+        Ok(())
+    };
 
     match e.codec {
         StoredCodec::Raw | StoredCodec::Proxy => {
@@ -555,7 +687,15 @@ fn extract_one(reader: &mut ArchiveReader, e: &FileEntry, out_dir: &Path, force:
             let res = io::copy(&mut (&mut dec).take(limit), &mut out);
             res.context("zstd payload is corrupt")?;
         }
-        StoredCodec::ManifestOnly => unreachable!(),
+        c if c.is_specialised() => {
+            // Check the stored bytes *before* handing them to a decoder.
+            io::copy(&mut stored_reader, &mut io::sink())?;
+            let (h, n) = stored_reader.peek();
+            check_stored(h, n)?;
+            let mut lim = LimitWriter::new(&mut out, limit);
+            catch_codec_panic(|| codecs::decode(c, &archive_path, e.payload_offset, e.stored_size, &mut lim))?;
+        }
+        _ => unreachable!(),
     }
     // Hash any stored bytes the decoder didn't consume, so the stored
     // digest always covers exactly `stored_size` bytes.
@@ -564,10 +704,7 @@ fn extract_one(reader: &mut ArchiveReader, e: &FileEntry, out_dir: &Path, force:
     let (buf, out_hash, out_n) = out.finish();
     buf.into_inner().map_err(|e| e.into_error())?;
 
-    ensure!(
-        stored_n == e.stored_size && stored_hash.to_hex().as_str() == e.stored_blake3,
-        "stored payload BLAKE3 mismatch (archive data is damaged)"
-    );
+    check_stored(stored_hash, stored_n)?;
     if e.codec.is_lossless() {
         ensure!(
             out_n == e.original_size && out_hash.to_hex().as_str() == e.original_blake3,
@@ -727,6 +864,10 @@ fn codec_label(c: StoredCodec) -> &'static str {
         StoredCodec::Zstd => "zstd",
         StoredCodec::Proxy => "proxy",
         StoredCodec::ManifestOnly => "hash",
+        StoredCodec::WavPack => "wv",
+        StoredCodec::Lepton => "lepton",
+        StoredCodec::JpegXl => "jxl",
+        StoredCodec::Sparse => "sparse",
     }
 }
 

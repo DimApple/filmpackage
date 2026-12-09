@@ -133,12 +133,27 @@ pub enum StoredCodec {
     Proxy,
     /// Nothing stored; only hash/size recorded (e.g. no decoder available).
     ManifestOnly,
+    /// Standard WavPack stream with the RIFF/AIFF header+trailer wrapped in it.
+    #[serde(rename = "wavpack")]
+    WavPack,
+    /// Lepton-recompressed JPEG.
+    Lepton,
+    /// Uncompressed TIFF/BMP: lossless JPEG-XL pixels + verbatim file bytes.
+    #[serde(rename = "jpegxl")]
+    JpegXl,
+    /// Zero-block-collapsed raw bytes.
+    Sparse,
 }
 
 impl StoredCodec {
     /// True if unpacking reproduces the original bytes.
     pub fn is_lossless(self) -> bool {
-        matches!(self, StoredCodec::Raw | StoredCodec::Zstd)
+        !matches!(self, StoredCodec::Proxy | StoredCodec::ManifestOnly)
+    }
+
+    /// Codecs decoded by `crate::codecs` (need seekable access to the payload).
+    pub fn is_specialised(self) -> bool {
+        matches!(self, StoredCodec::WavPack | StoredCodec::Lepton | StoredCodec::JpegXl | StoredCodec::Sparse)
     }
 }
 
@@ -277,8 +292,12 @@ impl<R: Read> HashReader<R> {
     pub fn new(inner: R) -> Self {
         HashReader { inner, hasher: blake3::Hasher::new(), count: 0 }
     }
-    pub fn finish(self) -> (blake3::Hash, u64) {
+    /// Hash and count of everything read so far.
+    pub fn peek(&self) -> (blake3::Hash, u64) {
         (self.hasher.finalize(), self.count)
+    }
+    pub fn finish(self) -> (blake3::Hash, u64) {
+        self.peek()
     }
 }
 
@@ -334,6 +353,11 @@ impl ArchiveWriter {
         self.pos += n;
     }
 
+    pub fn flush(&mut self) -> Result<()> {
+        self.out.flush()?;
+        Ok(())
+    }
+
     /// Discard everything written after `offset`.
     pub fn rewind_to(&mut self, offset: u64) -> Result<()> {
         ensure!(offset >= HEADER_LEN && offset <= self.pos, "invalid rewind");
@@ -373,7 +397,55 @@ impl ArchiveWriter {
 // Reader
 // ---------------------------------------------------------------------------
 
+/// Read+Seek view of `[start, start+len)` of a file, on its own handle.
+pub struct SliceReader {
+    file: File,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl SliceReader {
+    pub fn open(path: &Path, start: u64, len: u64) -> Result<Self> {
+        let mut file = File::open(path)?;
+        let flen = file.metadata()?.len();
+        ensure!(start.checked_add(len).is_some_and(|e| e <= flen), "payload out of range");
+        file.seek(SeekFrom::Start(start))?;
+        Ok(SliceReader { file, start, len, pos: 0 })
+    }
+}
+
+impl Read for SliceReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = (self.len - self.pos) as usize;
+        let n = buf.len().min(left);
+        if n == 0 {
+            return Ok(0);
+        }
+        let k = self.file.read(&mut buf[..n])?;
+        self.pos += k as u64;
+        Ok(k)
+    }
+}
+
+impl Seek for SliceReader {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let target = match to {
+            SeekFrom::Start(p) => p as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            SeekFrom::End(d) => self.len as i128 + d as i128,
+        };
+        if target < 0 || target > self.len as i128 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek outside payload"));
+        }
+        self.pos = target as u64;
+        self.file.seek(SeekFrom::Start(self.start + self.pos))?;
+        Ok(self.pos)
+    }
+}
+
 pub struct ArchiveReader {
+    pub path: PathBuf,
     file: File,
     pub header: Header,
     pub manifest: Manifest,
@@ -425,7 +497,7 @@ impl ArchiveReader {
             manifest.format_version
         );
 
-        Ok(ArchiveReader { file, header, manifest, file_len })
+        Ok(ArchiveReader { path: path.to_path_buf(), file, header, manifest, file_len })
     }
 
     pub fn is_ship(&self) -> bool {

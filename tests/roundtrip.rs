@@ -228,7 +228,7 @@ fn ship_roundtrip_makes_relinkable_proxies() {
     assert_eq!(backup.payload_offset, clip.payload_offset, "identical masters share one proxy");
     assert_eq!(backup.proxy.as_ref().unwrap().proxy_path, "DAY01/B_CAM/A001_C002_backup.mov");
     assert_eq!(get("DAY01/A_CAM/A001_C001.braw").codec, StoredCodec::ManifestOnly);
-    assert_eq!(get("SOUND/101-1.wav").codec, StoredCodec::Zstd);
+    assert_eq!(get("SOUND/101-1.wav").codec, StoredCodec::WavPack);
 
     run_ok(&["unpack", s(&arc), "-o", s(&out)]);
 

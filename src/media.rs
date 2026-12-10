@@ -380,7 +380,7 @@ pub fn make_proxy(
         bail!("no video stream found");
     }
     let lut_name = stage_lut(settings, work_dir)?;
-    let master_abs = std::fs::canonicalize(master).unwrap_or_else(|_| master.to_path_buf());
+    let master_abs = plain_absolute(master);
     let args = proxy_args(
         &ProxyInput::File(master_abs),
         Path::new("proxy.mov"),
@@ -398,6 +398,12 @@ pub fn make_proxy(
         bail!("ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     finish_proxy(settings, work_dir, master_rel, proxy_rel, &info, None)
+}
+
+/// A full path in its ordinary form. (`fs::canonicalize` on Windows returns
+/// `\\?\C:\...` paths, which not every external tool or SDK accepts.)
+fn plain_absolute(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 fn stage_lut(settings: &ProxySettings, work_dir: &Path) -> Result<Option<&'static str>> {
@@ -555,7 +561,7 @@ fn make_braw_proxy(
     proxy_rel: &str,
     work_dir: &Path,
 ) -> Result<(PathBuf, ProxyMeta)> {
-    let master_abs = std::fs::canonicalize(master).unwrap_or_else(|_| master.to_path_buf());
+    let master_abs = plain_absolute(master);
     let clip = braw_probe(bridge, &master_abs)?;
     ensure!(clip.frame_count > 0, "clip has no frames");
     let rate = fps_rational(clip.fps);

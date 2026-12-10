@@ -38,11 +38,16 @@ if(WIN32)
     set(sdk_libs "${sdk_libs}/ARM64")
   endif()
   # The Windows SDK ships an IDL file; MIDL turns it into the header and the IID table.
+  find_program(MIDL_EXE midl)
+  if(NOT MIDL_EXE)
+    message(FATAL_ERROR "midl.exe not found. Run this from \"Developer PowerShell for VS 2022\" "
+                        "(Start menu), not a normal PowerShell window.")
+  endif()
   set(gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
   file(MAKE_DIRECTORY "${gen}")
   add_custom_command(
     OUTPUT "${gen}/BlackmagicRawAPI.h" "${gen}/BlackmagicRawAPI_i.c"
-    COMMAND midl /nologo /env x64 /h BlackmagicRawAPI.h /iid BlackmagicRawAPI_i.c /tlb BlackmagicRawAPI.tlb
+    COMMAND "${MIDL_EXE}" /nologo /env x64 /h BlackmagicRawAPI.h /iid BlackmagicRawAPI_i.c /tlb BlackmagicRawAPI.tlb
             /out "${gen}" "${sdk_platform}/Include/BlackmagicRawAPI.idl"
     DEPENDS "${sdk_platform}/Include/BlackmagicRawAPI.idl"
     COMMENT "MIDL: BlackmagicRawAPI.idl")
